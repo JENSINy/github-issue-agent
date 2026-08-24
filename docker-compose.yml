@@ -22,8 +22,6 @@ services:
 
     volumes:
       - ./data:/app/data
-
-      # Demo repository:
       - "${HOST_REPOSITORY_PATH}:/workspace/repository:ro"
 
     healthcheck:
@@ -37,6 +35,8 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+
+    restart: unless-stopped
 
 
   frontend:
@@ -62,3 +62,5 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+
+    restart: unless-stopped
