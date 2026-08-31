@@ -1,8 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
 from typing import Any
 
+from pydantic import ValidationError
+
+from app.agent.tool_definitions import (
+    ReadIssueArguments,
+)
 from app.mcp_client.repo_client import (
     MCPClientError,
     MCPRepositoryClient,
@@ -18,10 +22,9 @@ class ToolExecutor:
     """
     Execute Agent tools.
 
-    Repository tools use MCP.
-
-    GitHub Issue reading remains a normal
-    synchronous Python tool.
+    Repository tools are discovered and executed dynamically through
+    MCP. Local application tools, such as GitHub Issue access, remain
+    normal Python tools.
     """
 
     def __init__(
@@ -32,23 +35,18 @@ class ToolExecutor:
         self.repo_client = repo_client
         self.github_tools = github_tools
 
-        self._repo_tools: dict[
-            str,
-            Callable[..., Awaitable[Any]],
-        ] = {
-            "list_files": (
-                self.repo_client.list_files
-            ),
-            "read_file": (
-                self.repo_client.read_file
-            ),
-            "search_code": (
-                self.repo_client.search_code
-            ),
-            "get_git_diff": (
-                self.repo_client.get_git_diff
-            ),
-        }
+        self._repo_tool_names: set[str] = set()
+
+    async def initialize(self) -> None:
+        """
+        Discover the currently available repository MCP tools.
+
+        This must be called after MCPRepositoryClient.connect().
+        """
+
+        self._repo_tool_names = (
+            await self.repo_client.get_tool_names()
+        )
 
     async def execute(
         self,
@@ -59,48 +57,75 @@ class ToolExecutor:
         Execute one Agent tool.
         """
 
-        repo_tool = self._repo_tools.get(
-            tool_name
-        )
+        if tool_name in self._repo_tool_names:
+            return await self._execute_repo_tool(
+                tool_name=tool_name,
+                arguments=arguments,
+            )
 
-        if repo_tool is not None:
-            try:
-                return await repo_tool(
-                    **arguments
-                )
-
-            except MCPClientError as exc:
-                raise ToolExecutionError(
-                    f"MCP tool '{tool_name}' failed: "
-                    f"{exc}"
-                ) from exc
-
-            except TypeError as exc:
-                raise ToolExecutionError(
-                    f"Invalid arguments for tool "
-                    f"'{tool_name}': {arguments}"
-                ) from exc
-
-        if (
-            tool_name == "read_issue"
-            and self.github_tools is not None
-        ):
-            try:
-                return self.github_tools.read_issue(
-                    **arguments
-                )
-
-            except TypeError as exc:
-                raise ToolExecutionError(
-                    f"Invalid arguments for tool "
-                    f"'read_issue': {arguments}"
-                ) from exc
-
-            except Exception as exc:
-                raise ToolExecutionError(
-                    f"GitHub tool failed: {exc}"
-                ) from exc
+        if tool_name == "read_issue":
+            return self._execute_read_issue(
+                arguments=arguments
+            )
 
         raise ToolExecutionError(
             f"Unknown tool: {tool_name}"
         )
+
+    async def _execute_repo_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> Any:
+        """
+        Execute one dynamically discovered MCP tool.
+        """
+
+        try:
+            return await self.repo_client.call_tool(
+                tool_name=tool_name,
+                arguments=arguments,
+            )
+
+        except MCPClientError as exc:
+            raise ToolExecutionError(
+                f"MCP tool '{tool_name}' failed: {exc}"
+            ) from exc
+
+    def _execute_read_issue(
+        self,
+        arguments: dict[str, Any],
+    ) -> Any:
+        """
+        Execute the local GitHub read_issue tool.
+        """
+
+        if self.github_tools is None:
+            raise ToolExecutionError(
+                "GitHub Issue access is not configured."
+            )
+
+        try:
+            parsed_arguments = (
+                ReadIssueArguments.model_validate(
+                    arguments
+                )
+            )
+
+        except ValidationError as exc:
+            raise ToolExecutionError(
+                "Invalid arguments for tool "
+                f"'read_issue': {arguments}"
+            ) from exc
+
+        try:
+            return self.github_tools.read_issue(
+                issue_number=(
+                    parsed_arguments.issue_number
+                )
+            )
+
+        except Exception as exc:
+            raise ToolExecutionError(
+                f"GitHub tool failed: {exc}"
+            ) from exc

@@ -16,10 +16,6 @@ from app.mcp_client.repo_client import (
 from app.models.agent import AgentTrace
 from app.models.analysis import AnalysisReport
 from app.services.deepseek_service import DeepSeekService
-from app.utils.json_utils import (
-    JSONExtractionError,
-    extract_json_object,
-)
 
 
 class AgentExecutionError(Exception):
@@ -30,6 +26,8 @@ class IssueAnalysisAgent:
     """
     Analyze GitHub Issues using DeepSeek,
     GitHub tools, and repository MCP tools.
+
+    Repository function schemas are discovered directly from MCP.
     """
 
     def __init__(
@@ -37,13 +35,19 @@ class IssueAnalysisAgent:
         llm_service: DeepSeekService,
         tool_executor: ToolExecutor,
         repo_client: MCPRepositoryClient,
-        tool_definitions: list[dict[str, Any]],
+        local_tool_definitions: (
+            list[dict[str, Any]] | None
+        ) = None,
         max_steps: int = 15,
     ) -> None:
         self.llm_service = llm_service
         self.tool_executor = tool_executor
         self.repo_client = repo_client
-        self.tool_definitions = tool_definitions
+
+        self.local_tool_definitions = (
+            local_tool_definitions or []
+        )
+
         self.max_steps = max_steps
 
         self.traces: list[AgentTrace] = []
@@ -55,15 +59,14 @@ class IssueAnalysisAgent:
         """
         Analyze an Issue.
 
-        One MCP connection is opened at the beginning
-        and reused until analysis completes.
+        One MCP connection is opened at the beginning and reused until
+        analysis completes. Repository tools are discovered after the
+        connection has been established.
         """
 
         self.traces = []
 
-        messages: list[
-            dict[str, Any]
-        ] = [
+        messages: list[dict[str, Any]] = [
             {
                 "role": "system",
                 "content": (
@@ -79,6 +82,12 @@ class IssueAnalysisAgent:
         try:
             await self.repo_client.connect()
 
+            tool_definitions = (
+                await self._build_tool_definitions()
+            )
+
+            await self.tool_executor.initialize()
+
             for step in range(
                 1,
                 self.max_steps + 1,
@@ -86,7 +95,7 @@ class IssueAnalysisAgent:
                 assistant_message = (
                     self.llm_service.chat(
                         messages=messages,
-                        tools=self.tool_definitions,
+                        tools=tool_definitions,
                     )
                 )
 
@@ -120,13 +129,32 @@ class IssueAnalysisAgent:
         finally:
             await self.repo_client.close()
 
+    async def _build_tool_definitions(
+        self,
+    ) -> list[dict[str, Any]]:
+        """
+        Combine dynamically discovered MCP tools with local tools.
+        """
+
+        repository_tools = (
+            await self.repo_client
+            .get_openai_tool_definitions()
+        )
+
+        return [
+            *repository_tools,
+            *self.local_tool_definitions,
+        ]
+
     async def _execute_tool_call(
         self,
         step: int,
         tool_call: Any,
         messages: list[dict[str, Any]],
     ) -> None:
-        """Execute one tool call."""
+        """
+        Execute one tool call returned by the model.
+        """
 
         tool_name = (
             tool_call.function.name
@@ -142,6 +170,12 @@ class IssueAnalysisAgent:
                 "Invalid arguments returned "
                 f"for tool '{tool_name}'."
             ) from exc
+
+        if not isinstance(arguments, dict):
+            raise AgentExecutionError(
+                "Tool arguments must be a JSON object "
+                f"for tool '{tool_name}'."
+            )
 
         result = await self.tool_executor.execute(
             tool_name=tool_name,
@@ -160,9 +194,7 @@ class IssueAnalysisAgent:
         messages.append(
             {
                 "role": "tool",
-                "tool_call_id": (
-                    tool_call.id
-                ),
+                "tool_call_id": tool_call.id,
                 "content": json.dumps(
                     result,
                     ensure_ascii=False,
@@ -172,41 +204,71 @@ class IssueAnalysisAgent:
         )
 
     def _generate_final_report(
-        self,
-        messages: list[dict[str, Any]],
+            self,
+            messages: list[dict[str, Any]],
     ) -> AnalysisReport:
-        """Generate the final structured report."""
+        """
+        Generate the final structured report.
 
-        report_messages = list(
-            messages
-        )
+        DeepSeek JSON Output may occasionally return
+        empty content, so retry the final formatting
+        request once.
+        """
+
+        report_messages = list(messages)
 
         report_messages.append(
             {
                 "role": "user",
-                "content": (
-                    STRUCTURED_REPORT_PROMPT
-                ),
+                "content": STRUCTURED_REPORT_PROMPT,
             }
         )
 
-        final_message = (
-            self.llm_service.chat(
+        max_attempts = 2
+
+        for attempt in range(
+                1,
+                max_attempts + 1,
+        ):
+            final_message = self.llm_service.chat(
                 messages=report_messages,
                 tools=None,
                 json_output=True,
             )
-        )
 
-        return self._parse_report(
-            final_message.content
+            content = final_message.content
+
+            if content and content.strip():
+                return self._parse_report(content)
+
+            if attempt < max_attempts:
+                report_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "The previous response was empty. "
+                            "Return the complete final report "
+                            "as one valid JSON object only."
+                        ),
+                    }
+                )
+
+        raise AgentExecutionError(
+            "Agent returned an empty final response "
+            "after retrying."
         )
 
     def _parse_report(
         self,
         content: str | None,
     ) -> AnalysisReport:
-        """Extract and validate the final report."""
+        """
+        Parse the JSON response directly with Pydantic.
+
+        DeepSeek JSON Output already guarantees that the response is
+        JSON, so there is no need to scan arbitrary model text looking
+        for the first decodable `{...}` object.
+        """
 
         if not content:
             raise AgentExecutionError(
@@ -215,27 +277,14 @@ class IssueAnalysisAgent:
             )
 
         try:
-            report_data = (
-                extract_json_object(
-                    content
-                )
-            )
-
-        except JSONExtractionError as exc:
-            raise AgentExecutionError(
-                "Agent response did not contain "
-                "a valid JSON object.\n\n"
-                f"Raw response:\n{content}"
-            ) from exc
-
-        try:
-            return AnalysisReport.model_validate(
-                report_data
+            return AnalysisReport.model_validate_json(
+                content
             )
 
         except ValidationError as exc:
             raise AgentExecutionError(
                 "Agent returned JSON but it did "
                 "not match AnalysisReport.\n\n"
-                f"Validation error:\n{exc}"
+                f"Validation error:\n{exc}\n\n"
+                f"Raw response:\n{content}"
             ) from exc

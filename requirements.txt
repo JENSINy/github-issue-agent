@@ -4,8 +4,9 @@ streamlit
 httpx
 openai
 pydantic
-python-dotenv
+pydantic-settings
 sqlalchemy
 gitpython
 mcp[cli]>=2,<3
 pytest
+pytest-asyncio

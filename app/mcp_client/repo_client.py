@@ -5,9 +5,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import anyio
 from mcp import Client, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.types import Tool
 
 
 class MCPClientError(Exception):
@@ -20,6 +20,9 @@ class MCPRepositoryClient:
 
     One MCP server subprocess is created for one client lifecycle.
     Multiple repository tool calls reuse the same connection.
+
+    Repository tool definitions are discovered dynamically from the
+    MCP server instead of being duplicated in the Agent layer.
     """
 
     def __init__(
@@ -41,12 +44,11 @@ class MCPRepositoryClient:
 
         if not self.server_script.exists():
             raise MCPClientError(
-                f"MCP server entry point not found: "
+                "MCP server entry point not found: "
                 f"{self.server_script}"
             )
 
         self._client: Client | None = None
-        self._client_context = None
 
     def _create_transport(self):
         """
@@ -60,14 +62,10 @@ class MCPRepositoryClient:
                 str(self.server_script),
                 self.repository_path,
             ],
-            cwd=str(
-                self.project_root
-            ),
+            cwd=str(self.project_root),
         )
 
-        return stdio_client(
-            server_params
-        )
+        return stdio_client(server_params)
 
     async def connect(self) -> None:
         """
@@ -77,27 +75,20 @@ class MCPRepositoryClient:
         if self._client is not None:
             return
 
-        transport = (
+        client = Client(
             self._create_transport()
         )
 
-        self._client = Client(
-            transport
-        )
-
-        self._client_context = self._client.__aenter__
-
         try:
-            await self._client.__aenter__()
+            await client.__aenter__()
 
         except Exception as exc:
-            self._client = None
-            self._client_context = None
-
             raise MCPClientError(
-                f"Unable to connect to repository MCP server: "
+                "Unable to connect to repository MCP server: "
                 f"{exc}"
             ) from exc
+
+        self._client = client
 
     async def close(self) -> None:
         """
@@ -109,9 +100,7 @@ class MCPRepositoryClient:
             return
 
         client = self._client
-
         self._client = None
-        self._client_context = None
 
         try:
             await client.__aexit__(
@@ -125,11 +114,9 @@ class MCPRepositoryClient:
                 f"Unable to close MCP client: {exc}"
             ) from exc
 
-    def _require_client(
-        self,
-    ) -> Client:
+    def _require_client(self) -> Client:
         """
-        Return the connected client.
+        Return the connected MCP client.
         """
 
         if self._client is None:
@@ -139,13 +126,97 @@ class MCPRepositoryClient:
 
         return self._client
 
+    async def list_tools(self) -> list[Tool]:
+        """
+        Discover every tool exposed by the MCP server.
+
+        MCP tool listing is paginated, so drain all pages instead of
+        assuming the first tools/list response contains every tool.
+        """
+
+        client = self._require_client()
+
+        tools: list[Tool] = []
+        cursor: str | None = None
+
+        try:
+            while True:
+                result = await client.list_tools(
+                    cursor=cursor
+                )
+
+                tools.extend(result.tools)
+
+                if result.next_cursor is None:
+                    break
+
+                cursor = result.next_cursor
+
+        except Exception as exc:
+            raise MCPClientError(
+                "Unable to list repository MCP tools: "
+                f"{exc}"
+            ) from exc
+
+        return tools
+
+    async def get_openai_tool_definitions(
+        self,
+    ) -> list[dict[str, Any]]:
+        """
+        Convert MCP Tool metadata into the function-tool shape
+        accepted by OpenAI-compatible Chat Completions APIs.
+
+        The source of truth remains the MCP server's @mcp.tool()
+        declaration and generated input schema.
+        """
+
+        tools = await self.list_tools()
+
+        definitions: list[dict[str, Any]] = []
+
+        for tool in tools:
+            definitions.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": (
+                            tool.description or ""
+                        ),
+                        "parameters": (
+                            tool.input_schema
+                        ),
+                    },
+                }
+            )
+
+        return definitions
+
+    async def get_tool_names(
+        self,
+    ) -> set[str]:
+        """
+        Return names of tools currently exposed by the MCP server.
+        """
+
+        tools = await self.list_tools()
+
+        return {
+            tool.name
+            for tool in tools
+        }
+
     async def call_tool(
         self,
         tool_name: str,
         arguments: dict[str, Any] | None = None,
     ) -> Any:
         """
-        Call one MCP tool using the existing connection.
+        Call any MCP repository tool dynamically.
+
+        No per-tool Python wrapper is required. The MCP server owns
+        both the tool schema and the implementation.
         """
 
         client = self._require_client()
@@ -161,37 +232,31 @@ class MCPRepositoryClient:
                 f"MCP tool '{tool_name}' failed: {exc}"
             ) from exc
 
-        if getattr(
-            result,
-            "is_error",
-            False,
-        ):
-            raise MCPClientError(
-                f"MCP tool returned an error: "
-                f"{tool_name}"
+        if result.is_error:
+            message = self._extract_error_text(
+                result.content
             )
 
-        structured_content = getattr(
-            result,
-            "structured_content",
-            None,
-        )
+            raise MCPClientError(
+                f"MCP tool '{tool_name}' returned an error"
+                + (
+                    f": {message}"
+                    if message
+                    else ""
+                )
+            )
 
-        if structured_content is not None:
-            return structured_content
+        if result.structured_content is not None:
+            return self._unwrap_result(
+                result.structured_content
+            )
 
-        content = getattr(
-            result,
-            "content",
-            None,
-        )
-
-        if not content:
+        if not result.content:
             return None
 
         text_parts: list[str] = []
 
-        for item in content:
+        for item in result.content:
             text = getattr(
                 item,
                 "text",
@@ -199,27 +264,39 @@ class MCPRepositoryClient:
             )
 
             if text is not None:
-                text_parts.append(
-                    text
-                )
+                text_parts.append(text)
 
         if not text_parts:
             return None
 
-        text = "\n".join(
-            text_parts
-        )
+        text = "\n".join(text_parts)
 
-        return self._decode_text_result(
-            text
-        )
+        return self._decode_text_result(text)
+
+    @staticmethod
+    def _unwrap_result(
+        value: Any,
+    ) -> Any:
+        """
+        MCP structured output generated from simple Python return
+        values may use {"result": ...}. Hide that transport wrapper
+        from the Agent.
+        """
+
+        if (
+            isinstance(value, dict)
+            and set(value.keys()) == {"result"}
+        ):
+            return value["result"]
+
+        return value
 
     @staticmethod
     def _decode_text_result(
         text: str,
     ) -> Any:
         """
-        Decode JSON-looking text when possible.
+        Decode JSON text when the MCP result is textual.
         """
 
         stripped = text.strip()
@@ -228,169 +305,36 @@ class MCPRepositoryClient:
             return ""
 
         try:
-            return json.loads(
-                stripped
-            )
+            decoded = json.loads(stripped)
 
         except json.JSONDecodeError:
             return text
 
-    async def list_files(
-        self,
-        path: str = ".",
-    ) -> list[str]:
-        """List repository files through MCP."""
-
-        result = await self.call_tool(
-            "list_files",
-            {
-                "path": path,
-                "max_files": 500,
-            },
+        return MCPRepositoryClient._unwrap_result(
+            decoded
         )
 
-        if isinstance(
-            result,
-            dict,
-        ):
-            possible_result = result.get(
-                "result"
-            )
-
-            if isinstance(
-                possible_result,
-                list,
-            ):
-                result = possible_result
-
-        if not isinstance(
-            result,
-            list,
-        ):
-            raise MCPClientError(
-                "Unexpected list_files result."
-            )
-
-        return [
-            str(item)
-            for item in result
-        ]
-
-    async def read_file(
-        self,
-        path: str,
+    @staticmethod
+    def _extract_error_text(
+        content: Any,
     ) -> str:
-        """Read one repository file through MCP."""
+        """
+        Extract readable text from an MCP error result.
+        """
 
-        result = await self.call_tool(
-            "read_file",
-            {
-                "path": path
-            },
-        )
+        if not content:
+            return ""
 
-        if isinstance(
-            result,
-            str,
-        ):
-            return result
+        parts: list[str] = []
 
-        if isinstance(
-            result,
-            dict,
-        ):
-            possible_result = result.get(
-                "result"
-            )
-
-            if isinstance(
-                possible_result,
-                str,
-            ):
-                return possible_result
-
-        return json.dumps(
-            result,
-            ensure_ascii=False,
-            default=str,
-        )
-
-    async def search_code(
-        self,
-        keyword: str,
-    ) -> list[dict[str, object]]:
-        """Search repository code through MCP."""
-
-        result = await self.call_tool(
-            "search_code",
-            {
-                "keyword": keyword,
-                "max_results": 50,
-            },
-        )
-
-        if isinstance(
-            result,
-            dict,
-        ):
-            possible_result = result.get(
-                "result"
-            )
-
-            if isinstance(
-                possible_result,
-                list,
-            ):
-                result = possible_result
-
-        if not isinstance(
-            result,
-            list,
-        ):
-            raise MCPClientError(
-                "Unexpected search_code result."
-            )
-
-        return [
-            item
-            for item in result
-            if isinstance(
+        for item in content:
+            text = getattr(
                 item,
-                dict,
-            )
-        ]
-
-    async def get_git_diff(
-        self,
-    ) -> str:
-        """Read Git diff through MCP."""
-
-        result = await self.call_tool(
-            "get_git_diff"
-        )
-
-        if isinstance(
-            result,
-            str,
-        ):
-            return result
-
-        if isinstance(
-            result,
-            dict,
-        ):
-            possible_result = result.get(
-                "result"
+                "text",
+                None,
             )
 
-            if isinstance(
-                possible_result,
-                str,
-            ):
-                return possible_result
+            if text:
+                parts.append(text)
 
-        return json.dumps(
-            result,
-            ensure_ascii=False,
-            default=str,
-        )
+        return "\n".join(parts)

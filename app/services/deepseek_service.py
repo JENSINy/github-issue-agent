@@ -24,20 +24,6 @@ class DeepSeekService:
         tools: list[dict[str, Any]] | None = None,
         json_output: bool = False,
     ) -> Any:
-        """
-        Send a chat completion request to DeepSeek.
-
-        Args:
-            messages:
-                Conversation messages.
-
-            tools:
-                Optional tool definitions used by the Agent.
-
-            json_output:
-                When True, request a JSON object response.
-        """
-
         request_params: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
@@ -53,10 +39,21 @@ class DeepSeekService:
                 "type": "json_object"
             }
 
+            request_params["max_tokens"] = 4096
+
         response = (
             self.client.chat.completions.create(
                 **request_params
             )
         )
 
-        return response.choices[0].message
+        choice = response.choices[0]
+
+        print(
+            "[DeepSeek] "
+            f"finish_reason={choice.finish_reason}, "
+            f"content_length="
+            f"{len(choice.message.content or '')}"
+        )
+
+        return choice.message

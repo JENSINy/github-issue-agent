@@ -4,8 +4,7 @@ from app.agent.issue_agent import (
     IssueAnalysisAgent,
 )
 from app.agent.tool_definitions import (
-    GITHUB_TOOL_DEFINITIONS,
-    REPO_TOOL_DEFINITIONS,
+    build_github_tool_definitions,
 )
 from app.agent.tool_executor import (
     ToolExecutor,
@@ -47,19 +46,17 @@ def create_issue_analysis_agent(
     """
     Build an Issue Analysis Agent.
 
-    Repository access is provided through
-    one persistent MCP client per Agent run.
+    Repository tool definitions are obtained dynamically from MCP.
+    Only application-local tools are configured here.
     """
 
     repo_client = MCPRepositoryClient(
         repository_path=repo_path
     )
 
-    github_tools = None
+    github_tools: GitHubTools | None = None
 
-    tool_definitions = list(
-        REPO_TOOL_DEFINITIONS
-    )
+    local_tool_definitions = []
 
     if github_owner and github_repo:
         github_service = GitHubService()
@@ -70,8 +67,8 @@ def create_issue_analysis_agent(
             repo=github_repo,
         )
 
-        tool_definitions.extend(
-            GITHUB_TOOL_DEFINITIONS
+        local_tool_definitions.extend(
+            build_github_tool_definitions()
         )
 
     tool_executor = ToolExecutor(
@@ -85,7 +82,9 @@ def create_issue_analysis_agent(
         llm_service=llm_service,
         tool_executor=tool_executor,
         repo_client=repo_client,
-        tool_definitions=tool_definitions,
+        local_tool_definitions=(
+            local_tool_definitions
+        ),
     )
 
 

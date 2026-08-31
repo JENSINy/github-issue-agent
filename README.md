@@ -1,242 +1,179 @@
-# GitHub Issue Analysis Agent
+# GitHub Issue Agent
 
 一个基于 **DeepSeek + MCP + FastAPI + Streamlit + SQLite** 构建的 GitHub Issue 智能分析 Agent。
 
-它可以读取 GitHub Issue，并通过 MCP 工具分析本地代码仓库，自动定位相关文件、分析可能原因，并生成修改方案、测试计划和风险说明。
+它可以读取 GitHub Issue，并通过 MCP Server 分析本地代码仓库，定位相关文件、分析可能原因，并生成结构化的修改方案和测试计划。
 
-项目支持 Docker Compose 部署、分析历史、任务管理，以及 GitHub Issue Preview / Creation。
+## 功能
 
----
+- 读取 GitHub Issue
+- 分析本地 Git 仓库
+- DeepSeek Tool Calling
+- MCP Repository Tools
+- MCP Tool 动态发现
+- Pydantic 结构化结果校验
+- Analysis History
+- Task Board
+- GitHub Issue 创建
+- Docker Compose 部署
+- SQLite 数据持久化
 
-## Features
-
-* GitHub Issue 自动读取与分析
-* DeepSeek Tool Calling Agent
-* MCP Repository 代码分析
-* 文件浏览、代码搜索、Git Diff
-* 结构化 Analysis Report
-* Analysis History
-* Task Board
-* GitHub Issue Preview / Creation
-* Docker Compose 部署
-* SQLite 数据持久化
-
----
-
-## Architecture
+## 架构
 
 ```text
-Browser
-  |
-  v
-Streamlit :8501
-  |
-  v
-FastAPI :8000
-  |
-  v
+Streamlit Frontend
+        |
+        v
+FastAPI Backend
+        |
+        v
 IssueAnalysisAgent
-  |
-  +--> GitHub API
-  |
-  +--> DeepSeek API
-  |
-  v
-MCPRepositoryClient
-  |
-  | stdio
-  v
-MCP Repository Server
-  |
-  v
-/workspace/repository
+        |
+        +-------------------+
+        |                   |
+        v                   v
+   GitHub API          DeepSeek API
+                            |
+                            v
+                  MCPRepositoryClient
+                            |
+                            v
+                    MCP Server (stdio)
+                            |
+                            v
+                    Local Repository
 ```
 
-MCP Server 不需要单独运行 Docker Container。
+MCP Server 会由 Backend 自动通过 stdio 启动，不需要单独运行。
 
-分析时 Backend 会自动启动 MCP Server 子进程。
+## Repository Tools
 
----
+当前 MCP Server 提供：
 
-## Tech Stack
+- `list_files`
+- `read_file`
+- `search_code`
+- `get_git_diff`
 
-| Component   | Technology             |
-| ----------- | ---------------------- |
-| Language    | Python 3.11            |
-| LLM         | DeepSeek               |
-| MCP         | Model Context Protocol |
-| Backend     | FastAPI                |
-| Frontend    | Streamlit              |
-| Database    | SQLite + SQLAlchemy    |
-| Git         | GitPython              |
-| Code Search | ripgrep                |
-| Container   | Docker Compose         |
+Repository Tool 通过 MCP SDK 动态发现。
 
----
+Agent 不再重复维护 Repository Tool 的静态 JSON Schema 和固定映射。
 
-## Project Structure
+如果以后新增：
+
+```python
+@mcp.tool()
+def get_commit_history(...):
+    ...
+```
+
+Agent 可以自动发现并调用，不需要再同步修改多个文件。
+
+## 技术栈
+
+- Python 3.11
+- FastAPI
+- Streamlit
+- DeepSeek API
+- OpenAI Python SDK
+- Model Context Protocol (MCP)
+- Pydantic
+- pydantic-settings
+- SQLAlchemy
+- SQLite
+- httpx
+- Docker Compose
+- pytest
+- pytest-asyncio
+
+## 项目结构
 
 ```text
 github-issue-agent/
 ├── app/
 │   ├── agent/
-│   ├── api/
-│   ├── database/
+│   │   ├── issue_agent.py
+│   │   ├── prompts.py
+│   │   ├── tool_definitions.py
+│   │   └── tool_executor.py
+│   ├── core/
+│   │   ├── config.py
+│   │   └── container.py
 │   ├── mcp_client/
+│   │   └── repo_client.py
 │   ├── mcp_server/
+│   │   └── server.py
+│   ├── models/
 │   ├── services/
+│   ├── tools/
 │   └── main.py
-│
 ├── frontend/
-├── data/
 ├── tests/
-│
+├── data/
 ├── Dockerfile
 ├── docker-compose.yml
 ├── requirements.txt
 ├── run_mcp_server.py
-├── .env.example
 └── README.md
 ```
 
----
+## 环境配置
 
-# Repository Tools
-
-Agent 可以通过 MCP 使用以下工具：
-
-### `list_files`
-
-查看仓库文件结构。
-
-### `read_file`
-
-读取 Repository 中的源码文件。
-
-### `search_code`
-
-使用 `ripgrep (rg)` 搜索代码。
-
-### `get_git_diff`
-
-读取当前 Git Diff。
-
-Repository MCP 主要用于只读分析，不负责修改源码。
-
----
-
-# Docker Deployment
-
-## 1. Clone Repository
-
-```bash
-git clone https://github.com/JENSINy/github-issue-agent.git
-cd github-issue-agent
-```
-
----
-
-## 2. Configure Environment
-
-复制 `.env.example`：
-
-Windows PowerShell：
-
-```powershell
-Copy-Item .env.example .env
-```
-
-Linux / macOS：
-
-```bash
-cp .env.example .env
-```
-
-修改 `.env`：
+在项目根目录创建 `.env`：
 
 ```env
 DEEPSEEK_API_KEY=your_deepseek_api_key
 DEEPSEEK_MODEL=deepseek-v4-flash
+DEEPSEEK_BASE_URL=https://api.deepseek.com
 
 GITHUB_TOKEN=your_github_token
+GITHUB_API_BASE_URL=https://api.github.com
 
-HOST_REPOSITORY_PATH=D:/project/agent/your-target-repository
+HOST_REPOSITORY_PATH=D:/path/to/your/repository
 ```
 
-`HOST_REPOSITORY_PATH` 是宿主机中需要分析的 Git Repository。
+如果分析 Private Repository，需要确保 `GITHUB_TOKEN` 有目标仓库和 Issue 的读取权限。
 
-例如：
+## Docker 运行
 
-```env
-HOST_REPOSITORY_PATH=D:/project/agent/ecommerce-support-agent
-```
+推荐使用 Docker Compose。
 
----
-
-## 3. Build
+首次启动：
 
 ```bash
-docker compose build
+docker compose up --build
 ```
 
-该命令根据 Dockerfile 构建 Backend 和 Frontend 所需的 Docker Image。
-
-Docker Image 中需要安装：
-
-```text
-git
-ripgrep
-```
-
-因为：
-
-```text
-git      -> get_git_diff
-ripgrep  -> search_code
-```
-
----
-
-## 4. Start
-
-第一次建议：
+后台运行：
 
 ```bash
-docker compose up
+docker compose up -d --build
 ```
 
-该命令启动 Backend 和 Frontend，并直接显示日志。
+停止：
 
-启动成功后访问：
+```bash
+docker compose down
+```
 
-| Service  | URL                            |
-| -------- | ------------------------------ |
-| Frontend | `http://localhost:8501`        |
-| Backend  | `http://localhost:8000`        |
-| Health   | `http://localhost:8000/health` |
-| Swagger  | `http://localhost:8000/docs`   |
+启动后访问：
 
----
+- Frontend：`http://localhost:8501`
+- Backend：`http://localhost:8000`
+- Health：`http://localhost:8000/health`
+- Swagger：`http://localhost:8000/docs`
 
-## Repository Path
+## Docker Repository Path
 
-Docker 模式下需要特别注意 Repository Path。
-
-假设 `.env`：
+`.env` 中配置宿主机仓库：
 
 ```env
-HOST_REPOSITORY_PATH=D:/project/agent/ecommerce-support-agent
+HOST_REPOSITORY_PATH=D:/path/to/your/repository
 ```
 
-Docker 会挂载为：
+Docker 会将它挂载到 Backend：
 
 ```text
-Host
-D:/project/agent/ecommerce-support-agent
-
-        ↓
-
-Docker Backend
 /workspace/repository
 ```
 
@@ -246,265 +183,29 @@ Docker Backend
 Repository Path
 ```
 
-必须填写：
-
-```text
-/workspace/repository
-```
-
-不要填写 Windows 路径：
-
-```text
-D:/project/agent/ecommerce-support-agent
-```
-
----
-
-## 5. Run Analysis
-
-访问：
-
-```text
-http://localhost:8501
-```
-
 填写：
 
 ```text
-Repository Path:
 /workspace/repository
+```
 
-GitHub Repository:
+GitHub Repository 填写：
+
+```text
 owner/repository
-
-Issue Number:
-issue number
 ```
 
-然后点击：
+例如：
 
 ```text
-Analyze Issue
+JENSINy/github-issue-agent
 ```
 
-正常情况下 Agent 会：
+不要填写完整 GitHub URL。
 
-```text
-Read GitHub Issue
-        ↓
-Inspect Repository
-        ↓
-Search Related Code
-        ↓
-Read Source Files
-        ↓
-Analyze Cause
-        ↓
-Generate Analysis Report
-```
+## 本地运行
 
----
-
-# Analysis Report
-
-分析结果主要包括：
-
-```text
-Issue Summary
-
-Related Files
-
-Possible Causes
-
-Evidence
-
-Modification Plan
-
-Test Plan
-
-Risks / Uncertainties
-```
-
-分析结果可以保存到：
-
-```text
-Analysis History
-```
-
-并进一步生成：
-
-```text
-Development Tasks
-```
-
----
-
-# Task Board
-
-Modification Plan 可以转换为开发任务。
-
-任务状态：
-
-```text
-todo
-in_progress
-done
-```
-
-典型流程：
-
-```text
-Analysis
-   ↓
-Generate Tasks
-   ↓
-Task Board
-   ↓
-GitHub Issue Preview
-   ↓
-Create GitHub Issue
-```
-
----
-
-# SQLite Persistence
-
-Docker Compose 将：
-
-```text
-./data
-```
-
-挂载到：
-
-```text
-/app/data
-```
-
-数据库文件不会因为 Container 被重新创建而丢失。
-
----
-
-# Common Docker Commands
-
-查看 Container 状态：
-
-```bash
-docker compose ps
-```
-
-查看 Backend 日志：
-
-```bash
-docker compose logs -f backend
-```
-
-后台运行：
-
-```bash
-docker compose up -d
-```
-
-修改代码或 Dockerfile 后重新构建：
-
-```bash
-docker compose up -d --build
-```
-
-停止项目：
-
-```bash
-docker compose down
-```
-
-这些命令分别用于：
-
-```text
-docker compose ps
-→ 查看运行状态
-
-docker compose logs -f backend
-→ 实时查看 Backend 日志
-
-docker compose up -d
-→ 后台启动
-
-docker compose up -d --build
-→ 重新构建并后台启动
-
-docker compose down
-→ 停止并删除 Container
-```
-
----
-
-# Troubleshooting
-
-## MCP Connection Error
-
-如果出现：
-
-```text
-Unable to connect to repository MCP server
-```
-
-首先检查页面中的 Repository Path 是否为：
-
-```text
-/workspace/repository
-```
-
-然后检查 Repository 是否成功挂载：
-
-```bash
-docker compose exec backend ls -la /workspace/repository
-```
-
----
-
-## Check Git
-
-```bash
-docker compose exec backend git --version
-```
-
-检查 Git 是否存在。
-
----
-
-## Check ripgrep
-
-```bash
-docker compose exec backend rg --version
-```
-
-检查 `search_code` 依赖的 ripgrep 是否存在。
-
----
-
-## Docker Hub Connection Error
-
-如果构建时出现：
-
-```text
-failed to fetch oauth token
-```
-
-可以先测试：
-
-```bash
-docker pull python:3.11-slim
-```
-
-该命令用于单独测试 Docker Hub 是否能够正常拉取基础镜像。
-
----
-
-# Local Development
-
-不使用 Docker 时：
-
-安装 Python Dependencies：
+安装依赖：
 
 ```bash
 pip install -r requirements.txt
@@ -516,74 +217,208 @@ pip install -r requirements.txt
 python -m uvicorn app.main:app --reload --port 8000
 ```
 
-启动 Frontend：
+另开终端启动 Frontend：
 
 ```bash
 streamlit run frontend/main.py
 ```
 
-本地运行时 Repository Path 使用真实路径，例如：
+本地运行时，Repository Path 使用本机真实路径。
+
+例如：
 
 ```text
-D:/project/agent/ecommerce-support-agent
+D:/project/agent/example-repository
 ```
 
-Docker 模式则使用：
+## MCP Tool 动态发现
+
+Repository Tools 只需要在 MCP Server 中定义：
+
+```python
+@mcp.tool()
+def search_code(
+    keyword: str,
+    max_results: int = 50,
+):
+    ...
+```
+
+Agent 会通过：
 
 ```text
-/workspace/repository
+list_tools()
 ```
 
----
+动态获取 Tool 的：
 
-# Testing
+- 名称
+- 描述
+- 参数 Schema
 
-运行：
+然后通过：
 
-```bash
-pytest
+```text
+call_tool(name, arguments)
 ```
 
-详细输出：
+统一执行。
+
+这样可以避免在：
+
+```text
+tool_definitions.py
+tool_executor.py
+repo_client.py
+```
+
+中重复维护 Repository Tool 信息。
+
+`read_issue` 属于应用本地 Tool，不属于 Repository MCP Tool。
+
+## 结构化分析结果
+
+最终分析结果使用 Pydantic `AnalysisReport` 校验。
+
+主要包含：
+
+- Issue Summary
+- Related Files
+- Possible Causes
+- Evidence
+- Modification Plan
+- Test Plan
+- Risks
+
+DeepSeek 最终返回 JSON，并通过：
+
+```python
+AnalysisReport.model_validate_json(content)
+```
+
+直接解析和校验。
+
+如果 DeepSeek 偶发返回空内容，最终报告阶段会进行有限次数重试。
+
+## 测试
+
+运行全部测试：
 
 ```bash
 pytest -v
 ```
 
----
+运行 MCP 集成测试：
 
-# Current Limitations
+```bash
+pytest tests/test_mcp_integration.py -v
+```
 
-* Repository MCP 当前主要用于只读代码分析
-* Docker Compose 一次挂载一个 Repository
-* Code Search 依赖 ripgrep
-* Git Diff 依赖 Git
-* GitHub Issue Creation 需要 GitHub Token
-* 当前使用 SQLite，更适合单实例运行
+运行 Agent 测试：
 
----
+```bash
+pytest tests/test_issue_agent.py -v
+```
 
-# Future Improvements
+测试主要覆盖：
 
-* GitHub PR Analysis
-* Automatic Patch Generation
-* Automatic Test Generation
-* GitHub Webhook
-* Multiple Repository Support
-* Streaming Agent Trace
-* Additional LLM Providers
-* CI/CD Integration
+- Agent 执行流程
+- MCP Tool 动态发现
+- MCP Tool 动态调用
+- MCP Integration
+- GitHub Service
+- Repository Service
+- Tool 参数校验
+- API
+- Analysis Service
+- Task Service
 
----
+## 常见问题
 
-# License
+### GitHub Repository 或 Issue 找不到
 
-当前项目暂未提供独立开源 License。
+如果出现：
 
----
+```text
+GitHub repository or Issue was not found.
+Check repository name and token access.
+```
 
-# Author
+检查：
 
-GitHub: [JENSINy](https://github.com/JENSINy)
+- Repository 是否填写为 `owner/repository`
+- Issue Number 是否存在
+- `GITHUB_TOKEN` 是否配置
+- Token 是否有 Private Repository 权限
 
-Repository: [github-issue-agent](https://github.com/JENSINy/github-issue-agent)
+查看 Docker 中的 GitHub 环境变量：
+
+```powershell
+docker compose exec backend env | Select-String GITHUB
+```
+
+### MCP Repository 错误
+
+Docker 模式下 Repository Path 应该填写：
+
+```text
+/workspace/repository
+```
+
+检查 Repository 是否正确挂载：
+
+```bash
+docker compose exec backend ls -la /workspace/repository
+```
+
+### Backend 是否正常
+
+检查：
+
+```text
+http://localhost:8000/health
+```
+
+或：
+
+```bash
+docker compose ps
+```
+
+查看 Backend 日志：
+
+```bash
+docker compose logs -f backend
+```
+
+### 浏览器无法访问 0.0.0.0
+
+如果日志显示：
+
+```text
+Uvicorn running on http://0.0.0.0:8000
+```
+
+浏览器应该访问：
+
+```text
+http://localhost:8000
+```
+
+而不是：
+
+```text
+http://0.0.0.0:8000
+```
+
+## 安全说明
+
+Repository MCP Tools 按只读分析设计。
+
+Docker 中目标 Repository 推荐以只读方式挂载，Repository Tools 不提供文件写入能力。
+
+GitHub 写操作需要单独的应用操作和具有对应权限的 GitHub Token。
+
+## License
+
+当前项目暂未指定 License。
